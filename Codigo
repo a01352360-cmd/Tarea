@@ -1,0 +1,476 @@
+clear; clc; close all;
+
+%% ===================== 1) PARAMETERS =====================
+
+% Area (km)
+area_w_km = 50;
+area_h_km = 50;
+
+% Grid (km per cell)
+grid_km = 1;
+
+% Mission: "fire" (5x5) or "person" (3x3)
+mission = "person";
+
+% Detection footprint (NxN cells).
+if mission == "fire"
+    detect_N = 5;        % 5x5 cells
+else
+    detect_N = 3;        % 3x3 cells
+end
+
+% Simulation step (GPS update interval) (s)
+dt = 15;
+
+% Max commanded speed (km/s)
+Vmax_km_s = 0.02;        % km/s
+
+% Wind disturbance as velocity added to motion (km/s)
+wind_ax_km_s = 0.010;    % amplitude in x (km/s).
+wind_ay_km_s = 0.006;    % amplitude in y (km/s).
+wind_fx_hz   = 1/180;    % frequency in x (1/s). Period 180 s.
+wind_fy_hz   = 1/240;    % frequency in y (1/s). Period 240 s.
+
+% Measurement error models (km)
+% Internal tracking: given in statement +/-0.25 km (random)
+trk_err_max_km = 0.25;
+
+% GPS error must be GREATER than internal tracking (per statement requirement)
+gps_err_max_km = 0.60;   
+
+% GPS connection model
+p_drop = 0.06;           % probability to lose GPS in one step (when connected)
+p_reco = 0.20;           % probability to recover GPS in one step (when disconnected)
+
+% Controllers to test
+controllers = ["P","PI","PD","PID"];
+
+% Gains
+% Units: controller output is velocity command (km/s)
+Kp = 10;
+Ki = 0.1;
+Kd = 5;
+
+% Stop conditions
+goal_tol_km = 0.40;      % consider reached waypoint if within this distance (km)
+max_steps   = 2500;      % hard cap to avoid infinite loops
+
+% GIF export
+make_gif = true;
+gif_name = sprintf("drone_%s_%s.gif", mission, datestr(now,"yyyymmdd_HHMMSS"));
+gif_fps  = 8;            % frames per second in GIF
+gif_stride = 1;          % write every Nth step to keep GIF small
+
+rng(2); % for repeatability
+
+%% ===================== 2) BUILD REFERENCE PATH (ZIGZAG) =====================
+
+step_km = detect_N * grid_km;
+
+ref = build_zigzag_path(area_w_km, area_h_km, step_km);
+
+% Initial position: start at first reference point (real position)
+x0 = ref.x(1);
+y0 = ref.y(1);
+
+%% ===================== 3) RUN SIMS (P, PI, PID) =====================
+results = struct();
+
+for c = 1:numel(controllers)
+    ctrl_type = controllers(c);
+
+    sim = simulate_drone( ...
+        ref, x0, y0, dt, max_steps, goal_tol_km, Vmax_km_s, ...
+        wind_ax_km_s, wind_fx_hz, wind_ay_km_s, wind_fy_hz, ...
+        gps_err_max_km, trk_err_max_km, p_drop, p_reco, ...
+        ctrl_type, Kp, Ki, Kd, ...
+        area_w_km, area_h_km);
+
+    results.(ctrl_type) = sim;
+
+    fprintf("\n[%s] steps=%d, MSE(km^2)=%.4f\n", ctrl_type, sim.k_end, sim.mse_km2);
+end
+
+%% ===================== 4) PLOTS =====================
+plot_results(ref, results, controllers, dt);
+
+%% ===================== 5) ANIMATION TO GIF (choose one controller) =====================
+
+best = controllers(1);
+best_mse = results.(best).mse_km2;
+for c = 2:numel(controllers)
+    t = controllers(c);
+    if results.(t).mse_km2 < best_mse
+        best = t;
+        best_mse = results.(t).mse_km2;
+    end
+end
+fprintf("\nBest controller by MSE: %s (%.4f km^2)\n", best, best_mse);
+
+if make_gif
+    write_gif(ref, results.(best), area_w_km, area_h_km, step_km, gif_name, gif_fps, gif_stride, best);
+    fprintf("GIF saved: %s\n", gif_name);
+end
+
+%% ===================== LOCAL FUNCTIONS =====================
+
+function ref = build_zigzag_path(W, H, step_km)
+% Returns a set of waypoints for a zigzag coverage path.
+% Starts near (step/2, step/2) and sweeps right/left while stepping up.
+    x_min = step_km/2;
+    x_max = W - step_km/2;
+    y_min = step_km/2;
+    y_max = H - step_km/2;
+
+    xs = x_min:step_km:x_max;
+    ys = y_min:step_km:y_max;
+
+    xw = [];
+    yw = [];
+    left_to_right = true;
+
+    for yi = 1:numel(ys)
+        y = ys(yi);
+        if left_to_right
+            xline = xs;
+        else
+            xline = fliplr(xs);
+        end
+        xw = [xw, xline];
+        yw = [yw, y*ones(1,numel(xline))];
+        left_to_right = ~left_to_right;
+    end
+
+    ref.x = xw(:);
+    ref.y = yw(:);
+end
+
+function sim = simulate_drone(ref, x0, y0, dt, max_steps, tol_km, Vmax, ...
+                              ax, fx, ay, fy, gps_err_max, trk_err_max, p_drop, p_reco, ...
+                              ctrl_type, Kp, Ki, Kd, ...
+                              area_w_km, area_h_km)
+% Simulates the drone following ref using a P/PI/PD/PID controller.
+% Real motion is disturbed by wind (added velocity).
+% Measurement switches between GPS and tracking depending on connection.
+
+    n_ref = numel(ref.x);
+    wp_i = 1;
+
+    % Real state
+    x = x0; y = y0;
+
+    % Controller memory
+    int_ex = 0; int_ey = 0;
+    prev_ex = 0; prev_ey = 0;
+
+    % GPS connection
+    gps_on = true;
+
+    % Logs (preallocate max_steps)
+    X  = nan(max_steps,1);  Y  = nan(max_steps,1);
+    Xh = nan(max_steps,1);  Yh = nan(max_steps,1);
+    Xr = nan(max_steps,1);  Yr = nan(max_steps,1);
+    Ux = nan(max_steps,1);  Uy = nan(max_steps,1);
+    Ex = nan(max_steps,1);  Ey = nan(max_steps,1);
+    GPS = false(max_steps,1);
+    Wvx = nan(max_steps,1); Wvy = nan(max_steps,1);
+
+    for k = 1:max_steps
+        t = (k-1)*dt;
+
+        % Current reference waypoint
+        xr = ref.x(wp_i);
+        yr = ref.y(wp_i);
+
+        % Wind velocity disturbance
+        wvx = ax * sin(2*pi*fx*t);
+        wvy = ay * sin(2*pi*fy*t);
+
+        % GPS connection update
+        if gps_on
+            if rand() < p_drop
+                gps_on = false;
+            end
+        else
+            if rand() < p_reco
+                gps_on = true;
+            end
+        end
+
+        % Measurement (what controller "sees")
+        if gps_on
+            exm = uniform_noise(-gps_err_max, gps_err_max);
+            eym = uniform_noise(-gps_err_max, gps_err_max);
+        else
+            exm = uniform_noise(-trk_err_max, trk_err_max);
+            eym = uniform_noise(-trk_err_max, trk_err_max);
+        end
+        x_hat = x + exm;
+        y_hat = y + eym;
+
+        % Control error (reference - measured)
+        ex = xr - x_hat;
+        ey = yr - y_hat;
+
+        % Controller output = velocity commands (km/s)
+        [ux, int_ex, prev_ex] = controller_1d(ctrl_type, ex, int_ex, prev_ex, dt, Kp, Ki, Kd);
+        [uy, int_ey, prev_ey] = controller_1d(ctrl_type, ey, int_ey, prev_ey, dt, Kp, Ki, Kd);
+
+        % Saturation (limit speed magnitude)
+        vmag = sqrt(ux^2 + uy^2);
+        if vmag > Vmax
+            s = Vmax / vmag;
+            ux = ux*s;
+            uy = uy*s;
+        end
+
+        % Real motion update: commanded velocity + wind velocity
+        x = x + (ux + wvx)*dt;
+        y = y + (uy + wvy)*dt;
+
+        % Keep inside the area bounds (simple clamp)
+        x = min(max(x, 0), area_w_km);
+        y = min(max(y, 0), area_h_km);
+
+        % Waypoint switching
+        dist_to_wp = hypot(x_hat - xr, y_hat - yr);
+        if dist_to_wp <= tol_km
+            wp_i = min(wp_i + 1, n_ref);
+        end
+
+        % Log
+        X(k)=x; Y(k)=y;
+        Xh(k)=x_hat; Yh(k)=y_hat;
+        Xr(k)=xr; Yr(k)=yr;
+        Ux(k)=ux; Uy(k)=uy;
+        Ex(k)=ex; Ey(k)=ey;
+        GPS(k)=gps_on;
+        Wvx(k)=wvx; Wvy(k)=wvy;
+
+        % Stop if last waypoint reached and close enough
+        if wp_i == n_ref && dist_to_wp <= tol_km
+            k_end = k;
+            break;
+        end
+    end
+
+    if ~exist('k_end','var')
+        k_end = max_steps;
+    end
+
+    % Trim logs
+    X=X(1:k_end); Y=Y(1:k_end);
+    Xh=Xh(1:k_end); Yh=Yh(1:k_end);
+    Xr=Xr(1:k_end); Yr=Yr(1:k_end);
+    Ux=Ux(1:k_end); Uy=Uy(1:k_end);
+    Ex=Ex(1:k_end); Ey=Ey(1:k_end);
+    GPS=GPS(1:k_end);
+    Wvx=Wvx(1:k_end); Wvy=Wvy(1:k_end);
+
+    % Metrics: position tracking MSE vs reference waypoint-at-time
+    err2 = (X - Xr).^2 + (Y - Yr).^2;
+    mse = mean(err2, 'omitnan');
+
+    sim.k_end = k_end;
+    sim.X = X; sim.Y = Y;
+    sim.Xh = Xh; sim.Yh = Yh;
+    sim.Xr = Xr; sim.Yr = Yr;
+    sim.Ux = Ux; sim.Uy = Uy;
+    sim.Ex = Ex; sim.Ey = Ey;
+    sim.GPS = GPS;
+    sim.Wvx = Wvx; sim.Wvy = Wvy;
+    sim.mse_km2 = mse;
+end
+
+function [u, int_e, prev_e] = controller_1d(type, e, int_e, prev_e, dt, Kp, Ki, Kd)
+% Returns velocity command u for one axis.
+
+    de = (e - prev_e) / dt;
+    prev_e = e;
+
+    if type == "P"
+        u = Kp * e;
+    
+    elseif type == "PI"
+        int_e = int_e + e * dt;
+        u = Kp * e + Ki * int_e;
+
+    elseif type == "PD"
+        u = Kp * e + Kd * de;
+
+    else % "PID"
+        int_e = int_e + e * dt;
+        u = Kp * e + Ki * int_e + Kd * de;
+    end
+end
+
+function v = uniform_noise(a, b)
+% Uniform random in [a,b]
+    v = a + (b-a)*rand();
+end
+
+function plot_results(ref, results, controllers, dt)
+    figure('Name','Trajectories');
+    hold on; grid on;
+    plot(ref.x, ref.y, 'k--', 'LineWidth', 1.0);
+    for c = 1:numel(controllers)
+        t = controllers(c);
+        sim = results.(t);
+        plot(sim.X, sim.Y, 'LineWidth', 1.5);
+    end
+    xlabel('x (km)'); ylabel('y (km)');
+    legend(["Reference", controllers], 'Location','best');
+    title('Reference vs real trajectory');
+    hold off;
+
+    figure('Name','Errors');
+    tiledlayout(3,1);
+
+    nexttile; hold on; grid on;
+    for c = 1:numel(controllers)
+        t = controllers(c); sim = results.(t);
+        plot((0:sim.k_end-1)*dt, sim.Ex, 'LineWidth', 1.1);
+    end
+    ylabel('e_x (km)');
+    legend(controllers,'Location','best');
+    title('Control error in X (reference - measured)');
+    hold off;
+
+    nexttile; hold on; grid on;
+    for c = 1:numel(controllers)
+        t = controllers(c); sim = results.(t);
+        plot((0:sim.k_end-1)*dt, sim.Ey, 'LineWidth', 1.1);
+    end
+    ylabel('e_y (km)');
+    legend(controllers,'Location','best');
+    title('Control error in Y (reference - measured)');
+    hold off;
+
+    nexttile; hold on; grid on;
+    for c = 1:numel(controllers)
+        t = controllers(c); sim = results.(t);
+        e2 = (sim.X - sim.Xr).^2 + (sim.Y - sim.Yr).^2;
+        plot((0:sim.k_end-1)*dt, e2, 'LineWidth', 1.1);
+    end
+    xlabel('time (s)');
+    ylabel('e^2 (km^2)');
+    legend(controllers,'Location','best');
+    title('Squared position error (x,y)');
+    hold off;
+
+    figure('Name','Sensor errors (measurement - real)');
+    tiledlayout(3,1);
+    
+    nexttile; hold on; grid on;
+    for c = 1:numel(controllers)
+        name = controllers(c); sim = results.(name);
+        tt = (0:sim.k_end-1)*dt;
+        plot(tt, sim.Xh - sim.X, 'LineWidth', 1.1);
+    end
+    ylabel('xhat - x (km)');
+    legend(controllers,'Location','best');
+    title('Measurement error in X (GPS/tracking)'); 
+    hold off;
+    
+    nexttile; hold on; grid on;
+    for c = 1:numel(controllers)
+        name = controllers(c); sim = results.(name);
+        tt = (0:sim.k_end-1)*dt;
+        plot(tt, sim.Yh - sim.Y, 'LineWidth', 1.1);
+    end
+    ylabel('yhat - y (km)');
+    legend(controllers,'Location','best');
+    title('Measurement error in Y (GPS/tracking)'); 
+    hold off;
+    
+    nexttile; hold on; grid on;
+    for c = 1:numel(controllers)
+        name = controllers(c); sim = results.(name);
+        tt = (0:sim.k_end-1)*dt;
+        e2sens = (sim.Xh - sim.X).^2 + (sim.Yh - sim.Y).^2;
+        plot(tt, e2sens, 'LineWidth', 1.1);
+    end
+    xlabel('time (s)');
+    ylabel('||e_{sens}||^2 (km^2)');
+    legend(controllers,'Location','best');
+    title('Squared measurement error (joint)'); 
+    hold off;
+
+    figure('Name','Wind disturbance (as velocity)');
+    tiledlayout(2,1);
+    
+    nexttile; hold on; grid on;
+    best_name = controllers(1);
+    best_mse = results.(best_name).mse_km2;
+    for c = 2:numel(controllers)
+        name = controllers(c);
+        if results.(name).mse_km2 < best_mse
+            best_name = name;
+            best_mse = results.(name).mse_km2;
+        end
+    end
+    simB = results.(best_name);
+    tt = (0:simB.k_end-1)*dt;
+    plot(tt, simB.Wvx, 'LineWidth', 1.2);
+    ylabel('Wvx (km/s)');
+    title(sprintf('Wind in X (shown for %s run)', best_name));
+    hold off;
+    
+    nexttile; hold on; grid on;
+    plot(tt, simB.Wvy, 'LineWidth', 1.2);
+    xlabel('time (s)');
+    ylabel('Wvy (km/s)');
+    title('Wind in Y');
+    hold off;
+end
+
+function write_gif(ref, sim, W, H, step_km, gif_name, fps, stride, ctrl_name)
+    fig = figure('Name','Animation','Color','w');
+    ax = axes(fig);
+    hold(ax,'on'); grid(ax,'on');
+    axis(ax, [0 W 0 H]);
+    xlabel(ax,'x (km)'); ylabel(ax,'y (km)');
+    title(ax, sprintf('Drone trajectory (%s)', ctrl_name));
+
+    % Optional grid lines at step_km
+    xticks(ax, 0:step_km:W);
+    yticks(ax, 0:step_km:H);
+
+    % Reference path
+    plot(ax, ref.x, ref.y, 'k--', 'LineWidth', 1.0);
+
+    % Handles for updating
+    hTrail = plot(ax, nan, nan, '-', 'LineWidth', 2.0);
+    hDot   = plot(ax, nan, nan, 'o', 'LineWidth', 2.0);
+
+    % Show GPS state text
+    hTxt = text(ax, 0.5, H-1.0, '', 'FontSize', 10, 'BackgroundColor','w');
+
+    delay = 1/fps;
+
+    for k = 1:stride:sim.k_end
+        set(hTrail, 'XData', sim.X(1:k), 'YData', sim.Y(1:k));
+        set(hDot,   'XData', sim.X(k),   'YData', sim.Y(k));
+
+        if sim.GPS(k)
+            s = 'GPS: ON';
+        else
+            s = 'GPS: OFF (tracking)';
+        end
+        set(hTxt, 'String', s);
+
+        drawnow;
+
+        frame = getframe(fig);
+        im = frame2im(frame);
+        [A,map] = rgb2ind(im,256);
+
+        if k == 1
+            imwrite(A,map,gif_name,'gif','LoopCount',inf,'DelayTime',delay);
+        else
+            imwrite(A,map,gif_name,'gif','WriteMode','append','DelayTime',delay);
+        end
+    end
+
+    close(fig);
+end
